@@ -7,6 +7,17 @@ pandas>=2.0.0
 # Environment variables
 python-dotenv>=1.0.0
 
-# Text analysis (add your chosen LLM/NLP library here)
-# anthropic>=0.25.0     # if using Claude API
-# openai>=1.0.0         # if using OpenAI
+# NLP & preprocessing
+nltk>=3.8.0
+spacy>=3.7.0
+
+# Sentiment analysis
+vaderSentiment>=3.3.2
+
+# Topic modeling
+bertopic>=0.16.0
+sentence-transformers>=2.7.0
+
+# Optional: LLM summarization (uncomment when ready)
+# anthropic>=0.25.0
+# openai>=1.0.0
