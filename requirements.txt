@@ -1,0 +1,12 @@
+# Reddit data collection
+praw>=7.7.0
+
+# Data handling
+pandas>=2.0.0
+
+# Environment variables
+python-dotenv>=1.0.0
+
+# Text analysis (add your chosen LLM/NLP library here)
+# anthropic>=0.25.0     # if using Claude API
+# openai>=1.0.0         # if using OpenAI
