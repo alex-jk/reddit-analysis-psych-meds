@@ -1,8 +1,15 @@
 # Reddit data collection
 praw>=7.7.0
 
+# Bulk historical data via HuggingFace Arctic Parquet dataset
+duckdb>=1.0.0
+huggingface_hub>=0.23.0
+
 # Data handling
 pandas>=2.0.0
+
+# Supabase / PostgreSQL
+psycopg2-binary>=2.9.0
 
 # Environment variables
 python-dotenv>=1.0.0
