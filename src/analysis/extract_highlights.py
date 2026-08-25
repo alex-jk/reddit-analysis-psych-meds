@@ -40,7 +40,18 @@ Extract two things and return as JSON:
 
 1. "highlights": 2-3 sentences copied EXACTLY as the person wrote them (no paraphrasing, no grammar fixes) that best capture how lamotrigine affected their depression, any specific changes (mood, energy, motivation, side effects), and how long it took if mentioned. Only use sentences that actually appear word-for-word in the post. Skip questions. Return as a plain string.
 
-2. "co_medications": list of medications the person is CURRENTLY taking ALONGSIDE lamotrigine at the same time. Do NOT include medications they tried in the past and stopped, or medications they are comparing lamotrigine to. Do NOT include lamotrigine itself. Use standard names (e.g. "sertraline", "Wellbutrin", "Adderall"). Return as a JSON array, e.g. ["sertraline"] or [].
+2. "co_medications": medications the person is CURRENTLY taking ALONGSIDE lamotrigine, with a sentiment for each. Work in two separate steps:
+
+   Step A — decide if a medication counts as "current". It COUNTS if the post indicates ongoing/present use, including long-term use ("I've been taking X for years", "I'm on X and Y", "still taking X", "currently on X"). It does NOT count — exclude it entirely, do not give it a sentiment — if the post says it was stopped, tapered off, quit, discontinued, or switched away from, or if it's only a past medication, a hypothetical ("would X help alongside lamotrigine?"), something being compared to lamotrigine, or something a doctor is only proposing/considering starting. Do NOT include lamotrigine/lamictal itself under any circumstance.
+
+   Step B — for each medication that passed Step A, set "sentiment":
+     "positive" — the post credits CURRENTLY TAKING this medication with improvement
+     "negative" — the post says this medication made things worse, caused a bad reaction, or is causing problems
+     "unclear"  — mentioned as currently taken, but the post doesn't say whether it's helping or hurting
+
+   IMPORTANT: if improvement is credited to STOPPING a medication, that medication fails Step A — exclude it, do not mark it "positive".
+
+   Use standard medication names (e.g. "sertraline", "Wellbutrin", "Adderall"). Return as a JSON array of objects, e.g. [{"name": "sertraline", "sentiment": "positive"}]. Return [] if none.
 
 Respond ONLY with: {"highlights": "...", "co_medications": [...]}"""
 
@@ -59,6 +70,17 @@ def get_openai_client():
     return OpenAI(api_key=api_key)
 
 
+def strip_json_fences(raw: str) -> str:
+    """GPT sometimes wraps JSON output in a ```json ... ``` code fence; strip it if present."""
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else text[3:]
+        if text.endswith("```"):
+            text = text[: -3]
+        text = text.strip()
+    return text
+
+
 def call_api(client: OpenAI, title: str, selftext: str, model: str) -> dict | None:
     text = f"Title: {title}\n\n{selftext[:1200]}"
     for attempt in range(3):
@@ -69,10 +91,10 @@ def call_api(client: OpenAI, title: str, selftext: str, model: str) -> dict | No
                     {"role": "system", "content": EXTRACT_PROMPT},
                     {"role": "user",   "content": text},
                 ],
-                max_tokens=300,
+                max_tokens=450,
                 temperature=0,
             )
-            return json.loads(resp.choices[0].message.content.strip())
+            return json.loads(strip_json_fences(resp.choices[0].message.content))
         except Exception as e:
             if attempt == 2:
                 print(f"  ERR({e})")
@@ -82,29 +104,27 @@ def call_api(client: OpenAI, title: str, selftext: str, model: str) -> dict | No
 
 
 def load_posts_from_db(sample_mode: bool) -> pd.DataFrame:
+    """
+    All unipolar positive-depression posts with usable text (no length percentile
+    cutoff -- that previously dropped 75% of eligible posts, leaving too few to see
+    real medication-combo frequencies).
+    """
     conn = get_pg_conn()
     print("Loading posts from DB ...", end=" ", flush=True)
     with conn.cursor() as cur:
         cur.execute("""
-            WITH base AS (
-                SELECT post_id, subreddit, title, selftext,
-                       LENGTH(selftext) AS text_length,
-                       comorbid_conditions
-                FROM posts
-                WHERE label_depression = TRUE
-                  AND depression_outcome = 'positive'
-                  AND selftext IS NOT NULL
-                  AND selftext NOT IN ('', '[removed]', '[deleted]')
-            ),
-            threshold AS (
-                SELECT PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY text_length) AS p75
-                FROM base
-            )
-            SELECT b.post_id, b.subreddit, b.title, b.selftext,
-                   b.text_length, b.comorbid_conditions
-            FROM base b, threshold t
-            WHERE b.text_length > t.p75
-            ORDER BY b.text_length DESC
+            SELECT post_id, subreddit, title, selftext,
+                   LENGTH(selftext) AS text_length,
+                   comorbid_conditions
+            FROM posts
+            WHERE label_depression = TRUE
+              AND depression_outcome = 'positive'
+              AND selftext IS NOT NULL
+              AND selftext NOT IN ('', '[removed]', '[deleted]')
+              AND NOT EXISTS (
+                  SELECT 1 FROM unnest(comorbid_conditions) c WHERE c ILIKE '%%bipolar%%'
+              )
+            ORDER BY text_length DESC
             LIMIT %s
         """, (5 if sample_mode else 10_000_000,))
         rows = cur.fetchall()
@@ -147,16 +167,21 @@ def run_main(client: OpenAI, model: str, sample_mode: bool):
         print(f"\nSaved to {CSV_PATH} ({len(df):,} rows)")
 
 
-def run_extract_combos(client: OpenAI, model: str, sample_mode: bool):
-    df = pd.read_csv(CSV_PATH)
+COMBO_PROMPT = """You are reading a Reddit post from someone who takes lamotrigine/lamictal for depression. Identify any OTHER medications they are CURRENTLY taking alongside it, with a sentiment for each. Work in two separate steps.
 
-    if "selftext" not in df.columns or df["selftext"].isna().all():
-        raise ValueError("CSV is missing selftext — re-run without --extract-combos to regenerate it.")
+Step A — decide if a medication counts as "current". It COUNTS if the post indicates ongoing/present use, including long-term use ("I've been taking X for years", "I'm on X and Y", "still taking X", "currently on X"). It does NOT count — exclude it entirely, do not give it a sentiment — if the post says it was stopped, tapered off, quit, discontinued, or switched away from, or if it's only a past medication, a hypothetical ("would X help alongside lamotrigine?"), something being compared to lamotrigine, or something a doctor is only proposing/considering starting. Do NOT include lamotrigine/lamictal itself under any circumstance — it is never its own co-medication.
 
-    print(f"Extracting co-medications for {len(df):,} posts ...\n")
+Step B — for each medication that passed Step A, set "sentiment":
+    "positive" — the post credits CURRENTLY TAKING this medication with improvement
+    "negative" — the post says this medication made things worse, caused a bad reaction, or is causing problems
+    "unclear"  — mentioned as currently taken, but the post doesn't say whether it's helping or hurting
 
-    COMBO_PROMPT = """List any medications the person is CURRENTLY taking ALONGSIDE lamotrigine at the same time. Do NOT include past meds or comparisons. Do NOT include lamotrigine itself. Use standard names. Return ONLY a JSON array, e.g. ["sertraline"] or []."""
+IMPORTANT: if improvement is credited to STOPPING a medication, that medication fails Step A — exclude it, do not mark it "positive".
 
+Use standard medication names (e.g. "sertraline", "Wellbutrin", "Adderall"). Return ONLY a JSON array of objects, e.g. [{"name": "sertraline", "sentiment": "positive"}]. Return [] if no co-medications."""
+
+
+def extract_combos_for_df(client: OpenAI, model: str, df: pd.DataFrame, sample_mode: bool) -> dict:
     def extract_combos(row):
         text = f"Title: {row.title}\n\n{str(row.selftext)[:1200]}"
         for attempt in range(3):
@@ -167,10 +192,10 @@ def run_extract_combos(client: OpenAI, model: str, sample_mode: bool):
                         {"role": "system", "content": COMBO_PROMPT},
                         {"role": "user",   "content": text},
                     ],
-                    max_tokens=100,
+                    max_tokens=200,
                     temperature=0,
                 )
-                return row.post_id, json.loads(resp.choices[0].message.content.strip())
+                return row.post_id, json.loads(strip_json_fences(resp.choices[0].message.content))
             except Exception as e:
                 if attempt == 2:
                     print(f"  ERR {row.post_id}: {e}")
@@ -187,14 +212,35 @@ def run_extract_combos(client: OpenAI, model: str, sample_mode: bool):
             print(f"  [{i}/{len(df)}] {post_id}: {result}")
             if sample_mode and i >= 5:
                 print("Sample done.")
-                return
+                break
+    return combos
 
-    df["co_medications"] = df["post_id"].map(combos)
+
+def run_extract_combos(client: OpenAI, model: str, sample_mode: bool):
+    """
+    Re-extracts co_medications WITH sentiment for EVERY post in the CSV (not just
+    ones that already have a co-med listed) -- a post with no co-med extracted by
+    an earlier/different prompt pass may still have one a fresh read would catch,
+    so re-checking everyone with the current prompt is the only way to keep the
+    whole dataset consistent with a single, known extraction logic.
+    """
+    df = pd.read_csv(CSV_PATH)
+
+    if "selftext" not in df.columns or df["selftext"].isna().all():
+        raise ValueError("CSV is missing selftext — re-run without --extract-combos to regenerate it.")
+
+    print(f"Re-extracting co-medications (with sentiment) for all {len(df):,} posts ...\n")
+
+    combos = extract_combos_for_df(client, model, df, sample_mode)
+    if sample_mode:
+        return
+
+    df["co_medications"] = df["post_id"].map(lambda pid: combos.get(pid, []))
     df.to_csv(CSV_PATH, index=False)
 
-    all_meds = [m.lower() for c in combos.values() for m in (c or [])]
-    print("\nMost common co-medications:")
-    for med, count in Counter(all_meds).most_common(20):
+    all_meds = [f"{m.get('name','?').lower()} ({m.get('sentiment','?')})" for c in combos.values() for m in (c or [])]
+    print("\nMost common co-medications (with sentiment):")
+    for med, count in Counter(all_meds).most_common(30):
         print(f"  {med}: {count}")
     print(f"\nSaved to {CSV_PATH}")
 
